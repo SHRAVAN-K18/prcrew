@@ -1,0 +1,27 @@
+name: Review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The tool comes from the base branch, so a pull request here cannot change its own reviewer.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: tool
+          persist-credentials: false
+      - uses: ./tool
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

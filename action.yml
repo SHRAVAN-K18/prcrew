@@ -1,0 +1,121 @@
+name: prcrew review
+description: Reviews a pull request for bugs, security holes and leaked secrets, and posts one prioritized comment.
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  anthropic-api-key:
+    description: Turns on the agents, billed per token to this key. Without it only the free rule-based checks run.
+    default: ""
+  github-token:
+    description: Token used to read the code and post the comment.
+    default: ${{ github.token }}
+  comment:
+    description: Set to false to keep the review in the run summary only.
+    default: "true"
+  fail-on-blocking:
+    description: Set to false to let the job pass when there are critical or high findings.
+    default: "true"
+  model:
+    description: Model the agents use.
+    default: claude-opus-5-6
+  sandbox-image:
+    description: Docker image with pytest and your dependencies for generated tests. A plain one is built if empty.
+    default: ""
+
+outputs:
+  blocking:
+    description: true when there are critical or high findings.
+    value: ${{ steps.review.outputs.blocking }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the event
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        # pull_request_target would hand secrets to code from forks.
+        if [ "$EVENT" != "pull_request" ]; then
+          echo "::error::prcrew runs on the pull_request event only, not $EVENT."
+          exit 1
+        fi
+
+    - name: Get the change
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        path: .prcrew/change
+        fetch-depth: 0
+        persist-credentials: false
+        token: ${{ inputs.github-token }}
+
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Install
+      shell: bash
+      # Run away from the checkout, and with -I, so the change cannot supply its own modules.
+      working-directory: ${{ runner.temp }}
+      run: |
+        python -I -m venv "$RUNNER_TEMP/prcrew-env"
+        "$RUNNER_TEMP/prcrew-env/bin/python" -I -m pip install --quiet "$GITHUB_ACTION_PATH"
+
+    - name: Build the sandbox
+      if: inputs.anthropic-api-key != '' && inputs.sandbox-image == ''
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: docker build --quiet --tag prcrew-sandbox --file "$GITHUB_ACTION_PATH/Dockerfile.sandbox" "$GITHUB_ACTION_PATH"
+
+    - name: Review
+      id: review
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        MODEL: ${{ inputs.model }}
+        IMAGE: ${{ inputs.sandbox-image || 'prcrew-sandbox' }}
+      run: |
+        options=(--base "$BASE" --fail-on-blocking --sandbox-image "$IMAGE")
+        if [ -z "$ANTHROPIC_API_KEY" ]; then options+=(--no-llm); fi
+        code=0
+        "$RUNNER_TEMP/prcrew-env/bin/prcrew" --backend api --model "$MODEL" \
+          --repo "$GITHUB_WORKSPACE/.prcrew/change" --out "$RUNNER_TEMP/prcrew-out" review "${options[@]}" || code=$?
+        # 1 means blocking findings. Anything higher means the review itself failed.
+        if [ "$code" -gt 1 ]; then exit "$code"; fi
+        if [ "$code" -eq 1 ]; then blocking=true; else blocking=false; fi
+        echo "blocking=$blocking" >> "$GITHUB_OUTPUT"
+        if [ -f "$RUNNER_TEMP/prcrew-out/review.md" ]; then
+          cat "$RUNNER_TEMP/prcrew-out/review.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "written=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Post the comment
+      # A pull request from a fork gets a read-only token, so its review stays in the run summary.
+      if: >-
+        inputs.comment == 'true' && steps.review.outputs.written == 'true'
+        && github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        "$RUNNER_TEMP/prcrew-env/bin/prcrew" post --github-repo "$GITHUB_REPOSITORY" --pr "$PR" \
+          --file "$RUNNER_TEMP/prcrew-out/review.md" --yes
+
+    - name: Clean up
+      if: always()
+      shell: bash
+      run: rm -rf "$GITHUB_WORKSPACE/.prcrew"
+
+    - name: Fail on blocking findings
+      if: inputs.fail-on-blocking == 'true' && steps.review.outputs.blocking == 'true'
+      shell: bash
+      run: |
+        echo "::error::prcrew found critical or high problems. See the review."
+        exit 1
